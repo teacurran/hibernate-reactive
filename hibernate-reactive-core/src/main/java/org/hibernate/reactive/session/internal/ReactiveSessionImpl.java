@@ -28,6 +28,7 @@ import org.hibernate.TypeMismatchException;
 import org.hibernate.UnknownEntityTypeException;
 import org.hibernate.UnresolvableObjectException;
 import org.hibernate.action.queue.spi.ActionQueue;
+import org.hibernate.boot.beanvalidation.BeanValidationEventListener;
 import org.hibernate.bytecode.enhance.spi.interceptor.EnhancementAsProxyLazinessInterceptor;
 import org.hibernate.bytecode.enhance.spi.interceptor.LazyAttributeLoadingInterceptor;
 import org.hibernate.collection.spi.PersistentCollection;
@@ -52,6 +53,7 @@ import org.hibernate.event.spi.LoadEventListener;
 import org.hibernate.event.spi.LockEvent;
 import org.hibernate.event.spi.MergeContext;
 import org.hibernate.event.spi.MergeEvent;
+import org.hibernate.event.spi.MergeEventListener;
 import org.hibernate.event.spi.PersistContext;
 import org.hibernate.event.spi.PersistEvent;
 import org.hibernate.event.spi.RefreshContext;
@@ -1193,7 +1195,7 @@ public class ReactiveSessionImpl extends SessionImpl implements ReactiveSession,
 		checkNoUnresolvedActionsBeforeOperation();
 
 		return getFactory().getEventListenerGroups().eventListenerGroup_MERGE
-				.fireEventOnEachListener( event, (ReactiveMergeEventListener l) -> l::reactiveOnMerge )
+				.fireEventOnEachListener( event, (MergeEventListener l) -> e -> reactiveOnMerge( l, e ) )
 				.handle( CompletionStages::handle )
 				.thenCompose( handler -> {
 					final Throwable e = checkNoUnresolvedActionsAfterOperation( handler.getThrowable() );
@@ -1262,7 +1264,7 @@ public class ReactiveSessionImpl extends SessionImpl implements ReactiveSession,
 		pulseTransactionCoordinator();
 
 		return getFactory().getEventListenerGroups().eventListenerGroup_MERGE
-				.fireEventOnEachListener( event, copiedAlready,(ReactiveMergeEventListener l) -> l::reactiveOnMerge )
+				.fireEventOnEachListener( event, copiedAlready, (MergeEventListener l) -> (e, c) -> reactiveOnMerge( l, e, c ) )
 				.handle( CompletionStages::handle )
 				.thenCompose( handler -> {
 					delayedAfterCompletion();
@@ -1271,6 +1273,41 @@ public class ReactiveSessionImpl extends SessionImpl implements ReactiveSession,
 							? failedFuture( convertException( e ) )
 							: voidFuture();
 				} );
+	}
+
+	/**
+	 * Hibernate ORM adds the {@link BeanValidationEventListener} to the merge event.
+	 * It only validates the entity in memory, so we call it synchronously,
+	 * as we already do for the pre-insert and pre-update validation.
+	 */
+	private static CompletionStage<Void> reactiveOnMerge(MergeEventListener listener, MergeEvent event) {
+		if ( listener instanceof ReactiveMergeEventListener reactiveListener ) {
+			return reactiveListener.reactiveOnMerge( event );
+		}
+		if ( listener instanceof BeanValidationEventListener validationListener ) {
+			validationListener.onMerge( event );
+			return voidFuture();
+		}
+		// Any other listener must be reactive
+		return ( (ReactiveMergeEventListener) listener ).reactiveOnMerge( event );
+	}
+
+	/**
+	 * @see #reactiveOnMerge(MergeEventListener, MergeEvent)
+	 */
+	private static CompletionStage<Void> reactiveOnMerge(
+			MergeEventListener listener,
+			MergeEvent event,
+			MergeContext copiedAlready) {
+		if ( listener instanceof ReactiveMergeEventListener reactiveListener ) {
+			return reactiveListener.reactiveOnMerge( event, copiedAlready );
+		}
+		if ( listener instanceof BeanValidationEventListener validationListener ) {
+			validationListener.onMerge( event, copiedAlready );
+			return voidFuture();
+		}
+		// Any other listener must be reactive
+		return ( (ReactiveMergeEventListener) listener ).reactiveOnMerge( event, copiedAlready );
 	}
 
 	@Override
